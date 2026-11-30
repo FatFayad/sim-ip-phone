@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#Delete this after analysis, Note to self: StackOver is now a AI slop hell
 """Record Line In for a few seconds and fingerprint buzz frequencies with Goertzel."""
 import math, subprocess, sys
 from array import array
