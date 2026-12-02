@@ -10,7 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -78,6 +82,11 @@ class Config:
     """Runtime configuration loaded from config.env."""
 
     discord_webhook_url: str = ""
+    discord_bot_token: str = ""
+    discord_channel_id: str = ""
+    discord_allowed_users: frozenset[str] = field(default_factory=frozenset)
+    otp_resend_numbers: tuple[tuple[str, str], ...] = ()
+    sms_isms_code: int = 7
     discord_mention: str = ""
     adb_serial: str = ""
     poll_interval_seconds: float = 2.5
@@ -106,6 +115,9 @@ class AlertEvent:
     description: str
     color: int
     fields: list[dict[str, object]] = field(default_factory=list)
+    otp_code: str = ""
+    otp_sender: str = ""
+    components: list[dict[str, object]] = field(default_factory=list)
 
 
 def _strip_quotes(value: str) -> str:
@@ -136,8 +148,34 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Config:
     extra_raw = raw.get("EXTRA_WATCH_PACKAGES", "")
     extra_pkgs = frozenset(p.strip() for p in extra_raw.split(",") if p.strip())
 
+    allowed_raw = raw.get("DISCORD_ALLOWED_USERS", "")
+    allowed_users = frozenset(u.strip() for u in allowed_raw.split(",") if u.strip())
+
+    recipients: list[tuple[str, str]] = []
+    for item in raw.get("OTP_RESEND_NUMBERS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            label, num = item.split(":", 1)
+            label, num = label.strip(), num.strip()
+        else:
+            label, num = item, item
+        if num:
+            recipients.append((label or num, num))
+
+    try:
+        isms_code = int(raw.get("SMS_ISMS_CODE") or 7)
+    except ValueError:
+        isms_code = 7
+
     return Config(
         discord_webhook_url=raw.get("DISCORD_WEBHOOK_URL", "").strip(),
+        discord_bot_token=raw.get("DISCORD_BOT_TOKEN", "").strip(),
+        discord_channel_id=raw.get("DISCORD_CHANNEL_ID", "").strip(),
+        discord_allowed_users=allowed_users,
+        otp_resend_numbers=tuple(recipients[:5]),
+        sms_isms_code=isms_code,
         discord_mention=raw.get("DISCORD_MENTION", "").strip(),
         adb_serial=raw.get("ADB_SERIAL", "").strip(),
         poll_interval_seconds=poll,
@@ -408,24 +446,145 @@ def parse_notifications(text: str) -> list[NotifRecord]:
     return records
 
 
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _clean_sms_text(text: str) -> str:
+    return _BIDI_RE.sub("", text).strip()
+
+
+def _sms_dedup_key(pkg: str, sender: str, body: str) -> str:
+    norm_sender = " ".join(_clean_sms_text(sender).split())
+    norm_body = " ".join(_clean_sms_text(body).split())
+    return f"{pkg}\n{norm_sender}\n{norm_body}"
+
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_OTP_STRONG_RE = re.compile(
+    r"(?i)(?:\botp\b|one[-\s]?time|verification\s*code|verify\s*code|security\s*code|"
+    r"login\s*code|auth(?:entication)?\s*code|passcode|2fa|do\s+not\s+share|"
+    r"never\s+share|ওটিপি|ভেরিফিকেশন|শেয়ার\s*করবেন\s*না)"
+)
+_OTP_WEAK_RE = re.compile(
+    r"(?i)(?:\bcode\b|\bpin\b|\bverify\b|\bconfirm\b|valid\s+for|expires?\s+in|"
+    r"কোড|পিন)"
+)
+_PROMO_RE = re.compile(
+    r"(?i)(?:\boffer\b|\bdiscount\b|\bpromo\b|\bdeal\b|\brecharge\b|\bvalid\s+till\b|"
+    r"\d+%\s*off|অফার|ছাড়|রিচার্জ|মেয়াদ|মেয়াদ)"
+)
+_STRIP_NOISE_RE = re.compile(
+    r"(?i)(?:https?://\S+|\*[0-9*#]+#|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|"
+    r"(?:৳|tk\.?|bdt|usd|\$|€|£)\s*\d[\d.,]*|\b\d[\d,]*\.\d+\b|\+?\d{10,15})"
+)
+
+
+def detect_otp(body: str) -> str | None:
+    """Return extracted OTP code if SMS looks like an OTP, else None."""
+    text = _clean_sms_text(body).translate(_BN_DIGITS)
+    if not text:
+        return None
+
+    m_google = re.search(r"\bG-(\d{6})\b", text)
+    if m_google:
+        return f"G-{m_google.group(1)}"
+
+    strong = bool(_OTP_STRONG_RE.search(text))
+    weak = bool(_OTP_WEAK_RE.search(text))
+    if not (strong or weak or text.startswith("<#>")):
+        return None
+    if _PROMO_RE.search(text) and not strong:
+        return None
+
+    cleaned = _STRIP_NOISE_RE.sub(" ", text)
+    candidates: list[str] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9])(\d{3}-\d{3}|\d{4,8})(?![A-Za-z0-9])", cleaned):
+        raw_code = m.group(1)
+        digits = raw_code.replace("-", "")
+        if len(digits) == 4 and 2020 <= int(digits) <= 2035 and not strong:
+            continue
+        candidates.append(raw_code)
+    return candidates[0] if candidates else None
+
+
+def send_sms_via_adb(serial: str, to_number: str, body: str, isms_code: int = 7) -> None:
+    """Send SMS verbatim from tablet SIM over USB ADB via Android 7 ISms binder call."""
+    # Preserve exact wording and newlines so Android SMS Retriever (<#> + app hash) and OTP autofill work.
+    clean_body = body.strip()
+    shell_cmd = (
+        f"service call isms {isms_code} i32 0 "
+        f"s16 com.android.mms.service "
+        f"s16 {shlex.quote(to_number)} "
+        f"s16 null "
+        f"s16 {shlex.quote(clean_body)} "
+        f"s16 null s16 null"
+    )
+    proc = subprocess.run(
+        _adb_base_cmd(serial) + ["shell", shell_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15.0,
+        check=False,
+    )
+    out = (proc.stdout + proc.stderr).strip()
+    if proc.returncode != 0 or "Error" in out or "Exception" in out:
+        raise RuntimeError(out or f"adb exit {proc.returncode}")
+
+
+class PendingOtpStore:
+    """In-memory TTL store mapping short button tokens to recent OTP SMS details."""
+
+    def __init__(self, ttl_seconds: float = 900.0) -> None:
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._items: dict[str, dict[str, object]] = {}
+
+    def put(self, sender: str, code: str, body: str) -> str:
+        token = secrets.token_hex(6)
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            self._items[token] = {"sender": sender, "code": code, "body": body, "ts": now}
+        return token
+
+    def get(self, token: str) -> dict[str, object] | None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            item = self._items.get(token)
+            return dict(item) if item else None
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._ttl
+        self._items = {k: v for k, v in self._items.items() if float(v["ts"]) >= cutoff}
+
+
+
 def extract_sms_content(notif: NotifRecord) -> tuple[str, str]:
     """Extract (sender, body) handling single SMS and Huawei InboxStyle grouped SMS."""
     extras = notif.extras
-    if extras.get("android.textLines") is not None and notif.ticker_text:
-        if ": " in notif.ticker_text:
-            sender, body = notif.ticker_text.split(": ", 1)
+    ticker = _clean_sms_text(notif.ticker_text) if notif.ticker_text else ""
+    if extras.get("android.textLines") is not None and ticker:
+        if ": " in ticker:
+            sender, body = ticker.split(": ", 1)
         else:
             sender = extras.get("android.title") or "SMS"
-            body = notif.ticker_text
+            body = ticker
     else:
         sender = extras.get("android.title") or "Unknown Sender"
-        body = (
-            extras.get("android.bigText")
-            or extras.get("android.text")
-            or notif.ticker_text
-            or "(Empty message)"
-        )
-    return sender.strip(), body.strip()
+        body = extras.get("android.bigText") or extras.get("android.text") or ""
+        if not body and ticker:
+            # Huawei pre-notification has null text/bigText and puts "Sender: Body" in tickerText.
+            if ": " in ticker:
+                t_sender, body = ticker.split(": ", 1)
+                if not extras.get("android.title"):
+                    sender = t_sender
+            else:
+                body = ticker
+        if not body:
+            body = "(Empty message)"
+    return _clean_sms_text(sender), _clean_sms_text(body)
 
 
 def _resolve_caller_from_snapshot(
@@ -621,35 +780,29 @@ def process_snapshot(
             sender, body = extract_sms_content(notif)
             if body == "(Empty message)":
                 continue
-            dedup_key = f"{notif.pkg}\n{sender}\n{body}"
+            dedup_key = _sms_dedup_key(notif.pkg, sender, body)
             prev_sent = state.recent_sms_hashes.get(dedup_key)
-            within_60s = prev_sent is not None and (ts - float(prev_sent.get("ts", 0.0))) <= 60.0
-            brand_new_distinct = (
-                is_new
-                and notif.creation_ms > 0
-                and notif.creation_ms == notif.update_ms
-                and (
-                    prev_sent is None
-                    or int(prev_sent.get("creation_ms", 0)) != notif.creation_ms
-                )
-            )
-            if within_60s and not brand_new_distinct:
+            if prev_sent is not None and (ts - float(prev_sent.get("ts", 0.0))) <= 60.0:
                 continue
 
             state.recent_sms_hashes[dedup_key] = {
                 "ts": ts,
                 "creation_ms": notif.creation_ms,
             }
+            otp_code = detect_otp(body) or ""
+            fields = [{"name": "From", "value": sender, "inline": True}]
+            if otp_code:
+                fields.append({"name": "OTP", "value": f"`{otp_code}`", "inline": True})
+            fields.append({"name": "Package", "value": notif.pkg, "inline": True})
+            fields.append(_sim_summary_field(telephony))
             alerts.append(
                 AlertEvent(
-                    title="💬 New SMS",
+                    title="🔐 OTP SMS" if otp_code else "💬 New SMS",
                     description=body,
-                    color=COLOR_BLUE,
-                    fields=[
-                        {"name": "From", "value": sender, "inline": True},
-                        {"name": "Package", "value": notif.pkg, "inline": True},
-                        _sim_summary_field(telephony),
-                    ],
+                    color=COLOR_GREEN if otp_code else COLOR_BLUE,
+                    fields=fields,
+                    otp_code=otp_code,
+                    otp_sender=sender,
                 )
             )
         elif notif.pkg in CALL_MISSED_PACKAGES:
@@ -685,14 +838,33 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - 3] + "..."
 
 
+def _attach_otp_buttons(
+    alert: AlertEvent, config: Config, otp_store: PendingOtpStore | None
+) -> None:
+    if not (alert.otp_code and otp_store and config.discord_bot_token and config.otp_resend_numbers):
+        return
+    token = otp_store.put(alert.otp_sender or "SIM", alert.otp_code, alert.description)
+    buttons = [
+        {
+            "type": 2,
+            "style": 1,
+            "label": _truncate(f"Resend to {label}", 80),
+            "custom_id": f"otp_resend:{token}:{idx}",
+        }
+        for idx, (label, _num) in enumerate(config.otp_resend_numbers[:5])
+    ]
+    alert.components = [{"type": 1, "components": buttons}]
+
+
 def send_discord_embed(
     alert: AlertEvent, config: Config, *, raise_on_error: bool = False
 ) -> bool:
-    """Post a rich Discord embed via webhook with Cloudflare-safe User-Agent & retries."""
-    if not config.discord_webhook_url:
+    """Post a rich Discord embed via Bot API (if configured) or webhook."""
+    use_bot = bool(config.discord_bot_token and config.discord_channel_id)
+    if not use_bot and not config.discord_webhook_url:
         fields_txt = ", ".join(f"{f['name']}={f['value']}" for f in alert.fields)
         print(
-            f"[DRY-RUN: DISCORD_WEBHOOK_URL not set] {alert.title} | {alert.description} | {fields_txt}",
+            f"[DRY-RUN: Discord not configured] {alert.title} | {alert.description} | {fields_txt}",
             flush=True,
         )
         return False
@@ -720,17 +892,24 @@ def send_discord_embed(
     }
     if config.discord_mention:
         payload["content"] = config.discord_mention
+    if use_bot and alert.components:
+        payload["components"] = alert.components
 
     body = json.dumps(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "SIM-ADB-Notifier/1.0",
     }
+    if use_bot:
+        target_url = f"https://discord.com/api/v10/channels/{config.discord_channel_id}/messages"
+        headers["Authorization"] = f"Bot {config.discord_bot_token}"
+    else:
+        target_url = config.discord_webhook_url
 
     last_err: Exception | None = None
     for attempt in range(3):
         req = urllib.request.Request(
-            config.discord_webhook_url, data=body, headers=headers, method="POST"
+            target_url, data=body, headers=headers, method="POST"
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -773,6 +952,178 @@ def send_discord_embed(
     if raise_on_error:
         raise RuntimeError(msg) from last_err
     return False
+
+
+
+class DiscordGatewayThread(threading.Thread):
+    """Minimal outbound Discord Gateway listener for OTP Resend button clicks."""
+
+    def __init__(
+        self,
+        get_config,
+        otp_store: PendingOtpStore,
+        stop_event: threading.Event,
+    ) -> None:
+        super().__init__(name="discord-gateway", daemon=True)
+        self._get_config = get_config
+        self._otp_store = otp_store
+        self._stop_event = stop_event
+
+    def _reply_interaction(self, int_id: str, int_token: str, content: str) -> None:
+        url = f"https://discord.com/api/v10/interactions/{int_id}/{int_token}/callback"
+        payload = json.dumps({"type": 4, "data": {"content": content, "flags": 64}}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "SIM-ADB-Notifier/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+        except Exception as exc:
+            print(f"[ERROR] Interaction reply failed: {exc}", file=sys.stderr, flush=True)
+
+    def _handle_interaction(self, data: dict[str, object]) -> None:
+        if data.get("type") != 3:
+            return
+        comp = data.get("data") or {}
+        custom_id = str(comp.get("custom_id") or "")
+        if not custom_id.startswith("otp_resend:"):
+            return
+
+        int_id = str(data.get("id") or "")
+        int_token = str(data.get("token") or "")
+        member = data.get("member") or {}
+        user = member.get("user") or data.get("user") or {}
+        user_id = str(user.get("id") or "")
+
+        cfg: Config = self._get_config()
+        if cfg.discord_allowed_users and user_id not in cfg.discord_allowed_users:
+            self._reply_interaction(int_id, int_token, "⛔ You are not allowed to use this button.")
+            return
+
+        parts = custom_id.split(":")
+        if len(parts) != 3:
+            self._reply_interaction(int_id, int_token, "❌ Invalid button payload.")
+            return
+        token, idx_str = parts[1], parts[2]
+        try:
+            label, number = cfg.otp_resend_numbers[int(idx_str)]
+        except (ValueError, IndexError):
+            self._reply_interaction(int_id, int_token, "❌ Recipient not configured.")
+            return
+
+        item = self._otp_store.get(token)
+        if not item:
+            self._reply_interaction(int_id, int_token, "⏱️ This OTP expired (>15m). Forward manually if still needed.")
+            return
+
+        sms_text = str(item["body"])
+        try:
+            send_sms_via_adb(cfg.adb_serial, number, sms_text, cfg.sms_isms_code)
+            print(f"Resent OTP from {item['sender']} to {label} ({number})", flush=True)
+            self._reply_interaction(
+                int_id,
+                int_token,
+                f"✅ Sent `{item['code']}` (from **{item['sender']}**) to **{label}** (`{number}`).",
+            )
+        except Exception as exc:
+            print(f"[ERROR] OTP resend failed: {exc}", file=sys.stderr, flush=True)
+            self._reply_interaction(int_id, int_token, f"❌ Failed to send SMS: `{_truncate(str(exc), 200)}`")
+
+    def run(self) -> None:
+        import wsproto
+        from wsproto.connection import ConnectionType
+        from wsproto.events import AcceptConnection, CloseConnection, Message, Ping, Pong, Request
+
+        while not self._stop_event.is_set():
+            cfg: Config = self._get_config()
+            if not cfg.discord_bot_token:
+                self._stop_event.wait(5.0)
+                continue
+
+            sock: ssl.SSLSocket | None = None
+            try:
+                raw_sock = socket.create_connection(("gateway.discord.gg", 443), timeout=15)
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname="gateway.discord.gg")
+                sock.settimeout(1.0)
+                ws = wsproto.WSConnection(ConnectionType.CLIENT)
+                sock.sendall(ws.send(Request(host="gateway.discord.gg", target="/?v=10&encoding=json")))
+
+                seq: int | None = None
+                hb_interval = 41.25
+                next_hb = time.monotonic() + hb_interval
+                identified = False
+                buf = ""
+
+                while not self._stop_event.is_set():
+                    if identified and time.monotonic() >= next_hb:
+                        sock.sendall(ws.send(Message(data=json.dumps({"op": 1, "d": seq}))))
+                        next_hb = time.monotonic() + hb_interval
+                    try:
+                        chunk = sock.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    ws.receive_data(chunk)
+                    for event in ws.events():
+                        if isinstance(event, AcceptConnection):
+                            continue
+                        if isinstance(event, Ping):
+                            sock.sendall(ws.send(Pong(payload=event.payload)))
+                        elif isinstance(event, CloseConnection):
+                            raise ConnectionError(f"gateway closed ({event.code})")
+                        elif isinstance(event, Message):
+                            buf += event.data if isinstance(event.data, str) else event.data.decode("utf-8", "replace")
+                            if not event.message_finished:
+                                continue
+                            msg = json.loads(buf)
+                            buf = ""
+                            op = msg.get("op")
+                            if msg.get("s") is not None:
+                                seq = int(msg["s"])
+                            if op == 10:
+                                hb_interval = float(msg["d"]["heartbeat_interval"]) / 1000.0
+                                next_hb = time.monotonic() + hb_interval * 0.5
+                                ident = {
+                                    "op": 2,
+                                    "d": {
+                                        "token": cfg.discord_bot_token,
+                                        "intents": 0,
+                                        "properties": {"os": "linux", "browser": "sim-notifier", "device": "h0mes"},
+                                    },
+                                }
+                                sock.sendall(ws.send(Message(data=json.dumps(ident))))
+                                identified = True
+                            elif op == 1:
+                                sock.sendall(ws.send(Message(data=json.dumps({"op": 1, "d": seq}))))
+                                next_hb = time.monotonic() + hb_interval
+                            elif op == 7:
+                                raise ConnectionError("gateway requested reconnect")
+                            elif op == 0:
+                                t = msg.get("t")
+                                if t == "READY":
+                                    u = (msg.get("d") or {}).get("user") or {}
+                                    print(f"Discord Gateway READY as {u.get('username', 'bot')}.", flush=True)
+                                elif t == "INTERACTION_CREATE":
+                                    threading.Thread(
+                                        target=self._handle_interaction,
+                                        args=(msg.get("d") or {},),
+                                        daemon=True,
+                                    ).start()
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    print(f"Discord Gateway disconnected ({exc}); reconnecting in 5s...", file=sys.stderr, flush=True)
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            self._stop_event.wait(5.0)
 
 
 def _service_active_status() -> str:
@@ -947,12 +1298,12 @@ Current Notification Manager state:
   Notification List:
     NotificationRecord(0x11111111: pkg=com.android.mms user=UserHandle{0} id=123 tag=null importance=4 key=0|com.android.mms|123|null|10010: Notification(pri=1 flags=0x10))
       key=0|com.android.mms|123|null|10010
-      tickerText=+8801XXXXXXXXX: Your OTP is 482910
+      tickerText=+8801700001111: Your OTP is 482910
 Do not share it.
       contentView=null
       defaults=0x00000001 flags=0x00000010
       extras={
-        android.title=String (+8801XXXXXXXXX)
+        android.title=String (+8801700001111)
         android.text=String (Your OTP is 482910...)
         android.bigText=String (Your OTP is 482910
 Do not share it.)
@@ -1026,9 +1377,10 @@ Current Notification Manager state:
     alerts = process_snapshot(
         state, t_idle, parse_notifications(notif_single_sms), DEFAULT_SMS_PACKAGES, now_ts=40.0
     )
-    assert len(alerts) == 1 and alerts[0].title == "💬 New SMS", alerts
+    assert len(alerts) == 1 and alerts[0].title == "🔐 OTP SMS", alerts
+    assert alerts[0].otp_code == "482910", alerts[0]
     assert alerts[0].description == "Your OTP is 482910\nDo not share it.", alerts[0]
-    assert alerts[0].fields[0]["value"] == "+8801XXXXXXXXX", alerts[0].fields
+    assert alerts[0].fields[0]["value"] == "+8801700001111", alerts[0].fields
 
     # (c) 2nd unread SMS grouped under InboxStyle extracted from tickerText
     alerts = process_snapshot(
@@ -1047,6 +1399,53 @@ Current Notification Manager state:
         now_ts=60.0,
     )
     assert alerts == [], f"expected dismissal update to be ignored, got {alerts}"
+
+    # (e) Huawei ticker-only pre-notification followed 1s later by multiline bigText -> 1 alert
+    notif_ticker_only = NotifRecord(
+        pkg="com.android.mms",
+        key="0|com.android.mms|124|null|10010",
+        flags=0x10,
+        ticker_text="\u202aCirkle 30D\u202c: Line 1 Line 2",
+        creation_ms=5000,
+        update_ms=5000,
+        extras={"android.title": "Cirkle 30D", "android.text": None, "android.bigText": None},
+    )
+    alerts = process_snapshot(state, t_idle, [notif_ticker_only], DEFAULT_SMS_PACKAGES, now_ts=100.0)
+    assert len(alerts) == 1 and alerts[0].description == "Line 1 Line 2", alerts
+
+    notif_bigtext = NotifRecord(
+        pkg="com.android.mms",
+        key="0|com.android.mms|124|null|10010",
+        flags=0x10,
+        ticker_text=None,
+        creation_ms=5000,
+        update_ms=6000,
+        extras={"android.title": "Cirkle 30D", "android.bigText": "Line 1\nLine 2"},
+    )
+    alerts = process_snapshot(state, t_idle, [notif_bigtext], DEFAULT_SMS_PACKAGES, now_ts=101.0)
+    assert alerts == [], f"expected ticker+bigText duplicate suppressed, got {alerts}"
+
+    # (f) Huawei cancel + repost 8s later with new creation_ms -> suppressed within 60s
+    process_snapshot(state, t_idle, [], DEFAULT_SMS_PACKAGES, now_ts=105.0)
+    notif_repost = NotifRecord(
+        pkg="com.android.mms",
+        key="0|com.android.mms|124|null|10010",
+        flags=0x10,
+        ticker_text=None,
+        creation_ms=13000,
+        update_ms=13000,
+        extras={"android.title": "Cirkle 30D", "android.bigText": "Line 1\nLine 2"},
+    )
+    alerts = process_snapshot(state, t_idle, [notif_repost], DEFAULT_SMS_PACKAGES, now_ts=108.0)
+    assert alerts == [], f"expected 8s repost duplicate suppressed, got {alerts}"
+
+    # (g) OTP detection (English, Bengali, Google, promo rejections)
+    assert detect_otp("Your OTP is 482910. Do not share it.") == "482910"
+    assert detect_otp("G-591024 is your Google verification code.") == "G-591024"
+    assert detect_otp("আপনার ভেরিফিকেশন কোডঃ ৪৮২৯১০। শেয়ার করবেন না।") == "482910"
+    assert detect_otp("আজকের CIRKLE! ৳১৬৩: ১৫জিবি (৩০দিন) নিতে ডায়াল - *412*794#") is None
+    assert detect_otp("Domino's App-এ ৫০% ছাড়! কোডঃ DEAL50 | Wed-Thu") is None
+    assert detect_otp("আপনি 20.00 টাকা রিচার্জ করেছেন, আপনার মেইন একাউন্টের মেয়াদ: 25/12/2026।") is None
 
     print("SELF-TEST OK")
     return 0
@@ -1069,6 +1468,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
+
+    otp_store = PendingOtpStore()
+    gw = DiscordGatewayThread(lambda: config, otp_store, stop_event)
+    gw.start()
 
     watcher = EventsWakeThread(config.adb_serial, wake_event, stop_event)
     watcher.start()
@@ -1156,7 +1559,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
 
                 for alert in alerts:
-                    print(f"Alert: {alert.title} - {alert.description}", flush=True)
+                    _attach_otp_buttons(alert, config, otp_store)
+                    print(f"Alert: {alert.title} (chars={len(alert.description)})", flush=True)
                     send_discord_embed(alert, config)
 
             except AdbTransportError as exc:
