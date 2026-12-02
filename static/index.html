@@ -884,6 +884,11 @@
   window.addEventListener("pointerdown", unlockAudioOnGesture, { passive: true });
   window.addEventListener("keydown", unlockAudioOnGesture, { passive: true });
 
+  window.addEventListener("pagehide", () => {
+    stopAudioEngine();
+    sendCtrl({ action: "audio_test", enable: false });
+  });
+
   // Boot
   fetch("/api/health").then((r) => r.json()).then((d) => {
     if (d.authenticated) showMainScreen();

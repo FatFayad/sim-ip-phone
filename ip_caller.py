@@ -85,6 +85,10 @@ class CallerConfig:
     session_secret: str = ""
     adb_serial: str = ""
     alsa_device: str = "plughw:0,0"
+    alsa_playback_device: str = ""
+    disable_pin: bool = False
+    audio_backend: str = "alsa"
+    bt_device_mac: str = ""
     capture_volume: int = 54
     line_out_volume: int = 45
     hum_filter_enabled: bool = True
@@ -131,6 +135,10 @@ def load_caller_config(
         session_secret=secret,
         adb_serial=raw.get("ADB_SERIAL", "").strip(),
         alsa_device=raw.get("ALSA_DEVICE", "plughw:0,0").strip() or "plughw:0,0",
+        alsa_playback_device=raw.get("ALSA_PLAYBACK_DEVICE", "").strip(),
+        disable_pin=(raw.get("DISABLE_PIN", "false").strip().lower() in ("1", "true", "yes", "on")),
+        audio_backend=(raw.get("AUDIO_BACKEND", "alsa").strip().lower() or "alsa"),
+        bt_device_mac=raw.get("BT_DEVICE_MAC", "").strip().upper(),
         capture_volume=_int_val("CAPTURE_VOLUME", 54, 0, 63),
         line_out_volume=_int_val("LINE_OUT_VOLUME", 45, 0, 87),
         hum_filter_enabled=hum_raw in ("1", "true", "yes", "on"),
@@ -316,6 +324,44 @@ async def apply_alc897_mixer(capture_vol: int, line_out_vol: int) -> None:
         await proc.wait()
 
 
+
+async def find_bt_hfp_nodes(mac: str, wait_secs: float = 4.0) -> tuple[str | None, str | None]:
+    """Wait for PipeWire BlueZ HFP SCO source/sink nodes for the paired tablet MAC."""
+    mac_us = mac.strip().upper().replace(":", "_")
+    if not mac_us:
+        return None, None
+    deadline = time.monotonic() + wait_secs
+    while True:
+        proc = await asyncio.create_subprocess_exec(
+            "pw-dump",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        src_node: str | None = None
+        sink_node: str | None = None
+        try:
+            objs = json.loads(out.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            objs = []
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            name = str(props.get("node.name") or "")
+            mclass = str(props.get("media.class") or "")
+            if mac_us not in name.upper():
+                continue
+            if name.startswith("bluez_input.") or mclass == "Audio/Source":
+                src_node = name
+            elif name.startswith("bluez_output.") or mclass == "Audio/Sink":
+                sink_node = name
+        if src_node and sink_node:
+            return src_node, sink_node
+        if time.monotonic() >= deadline:
+            return src_node, sink_node
+        await asyncio.sleep(0.25)
+
 class AlsaAudioBridge:
     """On-demand bidirectional 16 kHz PCM bridge between ALSA and WebSocket clients."""
 
@@ -341,7 +387,6 @@ class AlsaAudioBridge:
         async with self._lock:
             if self.active:
                 return
-            await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
             self.hpf.reset()
             self.tx_frames = 0
             self.tx_peak = 0
@@ -349,56 +394,92 @@ class AlsaAudioBridge:
             self.rx_peak = 0
             self._play_queue = asyncio.Queue(maxsize=12)
 
-            self._rec_proc = await asyncio.create_subprocess_exec(
-                "arecord",
-                "-q",
-                "-D",
-                self.config.alsa_device,
-                "-f",
-                "S16_LE",
-                "-r",
-                str(SAMPLE_RATE),
-                "-c",
-                "2",
-                "--buffer-size=3200",
-                "--period-size=640",
-                "-t",
-                "raw",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            self._play_proc = await asyncio.create_subprocess_exec(
-                "aplay",
-                "-q",
-                "-D",
-                self.config.alsa_device,
-                "-f",
-                "S16_LE",
-                "-r",
-                str(SAMPLE_RATE),
-                "-c",
-                "2",
-                "--buffer-size=3200",
-                "--period-size=640",
-                "-t",
-                "raw",
-                stdin=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            self.active = True
-            self._tasks = [
-                asyncio.create_task(self._capture_loop(), name="alsa-capture"),
-                asyncio.create_task(self._playback_loop(), name="alsa-playback"),
-                asyncio.create_task(self._stats_loop(), name="alsa-stats"),
-            ]
-            # Re-apply ALC897 mixer after PCM devices open so WirePlumber cannot revert Input Source to Rear Mic
-            await asyncio.sleep(0.25)
-            await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
-            print(
-                f"AlsaAudioBridge started (device={self.config.alsa_device}, "
-                f"capture={self.capture_volume}, out={self.line_out_volume}, hpf={self.hum_filter_enabled})",
-                flush=True,
-            )
+            if self.config.audio_backend == "bt_hfp":
+                src_node, sink_node = await find_bt_hfp_nodes(self.config.bt_device_mac, wait_secs=4.5)
+                if not (src_node and sink_node):
+                    print(
+                        f"BT HFP SCO nodes not ready for {self.config.bt_device_mac} "
+                        f"(src={src_node}, sink={sink_node}) - SCO opens when a call is active.",
+                        flush=True,
+                    )
+                    self._play_queue = None
+                    return
+                self._rec_proc = await asyncio.create_subprocess_exec(
+                    "pw-cat", "-r", "-a", "--format", "s16",
+                    "--rate", str(SAMPLE_RATE), "--channels", "2",
+                    "--latency", "40ms", "--target", src_node, "-",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._play_proc = await asyncio.create_subprocess_exec(
+                    "pw-cat", "-p", "-a", "--format", "s16",
+                    "--rate", str(SAMPLE_RATE), "--channels", "2",
+                    "--latency", "40ms", "--target", sink_node, "-",
+                    stdin=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self.active = True
+                self._tasks = [
+                    asyncio.create_task(self._capture_loop(), name="bt-capture"),
+                    asyncio.create_task(self._playback_loop(), name="bt-playback"),
+                    asyncio.create_task(self._stats_loop(), name="bt-stats"),
+                ]
+                print(
+                    f"Bluetooth HFP AudioBridge started (src={src_node}, sink={sink_node}, hpf={self.hum_filter_enabled})",
+                    flush=True,
+                )
+            else:
+                await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
+                self._rec_proc = await asyncio.create_subprocess_exec(
+                    "arecord",
+                    "-q",
+                    "-D",
+                    self.config.alsa_device,
+                    "-f",
+                    "S16_LE",
+                    "-r",
+                    str(SAMPLE_RATE),
+                    "-c",
+                    "2",
+                    "--buffer-size=3200",
+                    "--period-size=640",
+                    "-t",
+                    "raw",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._play_proc = await asyncio.create_subprocess_exec(
+                    "aplay",
+                    "-q",
+                    "-D",
+                    self.config.alsa_playback_device or self.config.alsa_device,
+                    "-f",
+                    "S16_LE",
+                    "-r",
+                    str(SAMPLE_RATE),
+                    "-c",
+                    "2",
+                    "--buffer-size=3200",
+                    "--period-size=640",
+                    "-t",
+                    "raw",
+                    stdin=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self.active = True
+                self._tasks = [
+                    asyncio.create_task(self._capture_loop(), name="alsa-capture"),
+                    asyncio.create_task(self._playback_loop(), name="alsa-playback"),
+                    asyncio.create_task(self._stats_loop(), name="alsa-stats"),
+                ]
+                # Re-apply ALC897 mixer after PCM devices open so WirePlumber cannot revert Input Source to Rear Mic
+                await asyncio.sleep(0.25)
+                await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
+                print(
+                    f"AlsaAudioBridge started (device={self.config.alsa_device}, "
+                    f"capture={self.capture_volume}, out={self.line_out_volume}, hpf={self.hum_filter_enabled})",
+                    flush=True,
+                )
 
     async def stop(self) -> None:
         async with self._lock:
@@ -648,11 +729,14 @@ class CallManager:
         tel = sim_notifier.parse_telephony(tel_raw)
         m_main = re.search(r"mMainType=(0x[0-9a-fA-F]+)", audio_raw)
         main_hex = m_main.group(1).lower() if m_main else "0x0"
-        jack_mode = (
-            "headset"
-            if main_hex == "0x1"
-            else ("headphone" if main_hex == "0x2" else "unplugged")
-        )
+        if self.config.audio_backend == "bt_hfp":
+            jack_mode = "bt_hfp"
+        else:
+            jack_mode = (
+                "headset"
+                if main_hex == "0x1"
+                else ("headphone" if main_hex == "0x2" else "unplugged")
+            )
 
         new_state = int(tel["call_state"])
         incoming_num = str(tel["incoming_number"] or "").strip()
@@ -828,6 +912,8 @@ def build_app(config: CallerConfig) -> FastAPI:
         return await call_next(request)
 
     def _is_valid_token(token: str | None) -> bool:
+        if config.disable_pin:
+            return True
         return bool(token) and token not in revoked_tokens and verify_session_token(
             token, config.session_secret
         )
@@ -1039,13 +1125,13 @@ def validate_pin(pin: str) -> str | None:
     if p == "2580":
         return "Refusing weak default PIN (2580). Run: ./ip_caller.py set-pin <NEW_PIN>"
     if not re.fullmatch(r"[A-Za-z0-9]{4,32}", p):
-        return "PIN must be 4-32 alphanumeric characters."
+        return "PIN must be 4–32 alphanumeric characters."
     return None
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     config = load_caller_config(args.config, ensure_secret=True)
-    pin_err = validate_pin(config.caller_pin)
+    pin_err = None if config.disable_pin else validate_pin(config.caller_pin)
     if pin_err:
         print(pin_err, file=sys.stderr)
         return 1
@@ -1069,7 +1155,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     server = uvicorn.Server(uv_cfg)
     print(
         f"Starting {SERVICE_NAME} on https://{config.bind_host}:{config.https_port} "
-        f"(LAN https://192.168.x.200:{config.https_port})",
+        f"(LAN https://<LAN_IP>:{config.https_port})",
         flush=True,
     )
     server.run()
@@ -1110,7 +1196,7 @@ def cmd_set_pin(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     config = load_caller_config(args.config, ensure_secret=False)
     print(f"Service ({SERVICE_NAME}): {_service_active_status()}")
-    print(f"LAN URL: https://192.168.x.200:{config.https_port}")
+    print(f"LAN URL: https://<LAN_IP>:{config.https_port}")
     print(f"Tailscale URL: https://<TAILSCALE_IP>:{config.https_port}")
     print(f"TLS cert: {DEFAULT_CERT_PATH} ({'present' if DEFAULT_CERT_PATH.exists() else 'missing'})")
 
@@ -1217,15 +1303,15 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         assert not is_allowed_client_ip(bad_ip), f"Should block {bad_ip}"
 
     lim = LoginRateLimiter(max_fails=3, window_s=60)
-    assert lim.retry_after("192.168.1.9", now=100.0) == 0
-    assert lim.record_failure("192.168.1.9", now=100.0) == 0
-    assert lim.record_failure("192.168.1.9", now=101.0) == 0
-    assert lim.record_failure("192.168.1.9", now=102.0) == 60
-    assert lim.retry_after("192.168.1.9", now=120.0) == 42
-    assert lim.retry_after("192.168.1.9", now=165.0) == 0
-    lim.record_failure("192.168.1.9", now=170.0)
-    lim.reset("192.168.1.9")
-    assert lim.retry_after("192.168.1.9", now=171.0) == 0
+    assert lim.retry_after("192.168.2.9", now=100.0) == 0
+    assert lim.record_failure("192.168.2.9", now=100.0) == 0
+    assert lim.record_failure("192.168.2.9", now=101.0) == 0
+    assert lim.record_failure("192.168.2.9", now=102.0) == 60
+    assert lim.retry_after("192.168.2.9", now=120.0) == 42
+    assert lim.retry_after("192.168.2.9", now=165.0) == 0
+    lim.record_failure("192.168.2.9", now=170.0)
+    lim.reset("192.168.2.9")
+    assert lim.retry_after("192.168.2.9", now=171.0) == 0
 
     print("IP-CALLER SELF-TEST OK")
     return 0
