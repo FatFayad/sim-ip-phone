@@ -20,12 +20,10 @@ One annoying Debian headless gotcha: WirePlumber disables BlueZ monitoring when 
 
 ## Audio delay breakdown
 
-On LAN, the software + Bluetooth pipeline adds roughly 300 to 480 ms round-trip on top of normal GSM carrier delay. Totally fine for normal calls, just a slight walkie-talkie feel if both people talk at the exact same time.
+The first Bluetooth HFP cut added roughly 300 to 480 ms round-trip on LAN because of 40 ms stereo frames (640 samples), `pw-cat --latency 40ms`, and a 60 ms browser jitter buffer. After tightening the pipeline, the software overhead drops to roughly half that:
 
-Where the delay comes from in the current code:
-
-- Browser mic to tablet SIM (TX, roughly 120 to 230 ms one-way): 40 ms browser `AudioWorklet` frame (640 samples at 16 kHz), 2 to 10 ms LAN WebSocket, 0 to 40 ms Python `asyncio.Queue` buffering, 40 to 62 ms `pw-cat --latency 40ms` plus PipeWire's 1024-sample quantum at 48 kHz (21.3 ms), and 40 to 80 ms over the Bluetooth HFP SCO air link.
-- Tablet SIM to browser speaker (RX, roughly 160 to 250 ms one-way): 40 to 80 ms Bluetooth HFP SCO air link, 60 to 100 ms `pw-cat --latency 40ms` + 40 ms `readexactly(2560)` frame + PipeWire quantum, 2 to 10 ms LAN WebSocket, and a 60 ms browser jitter buffer (`nextPlayTime = now + 0.06`, capped at 240 ms drift).
+- Browser mic to tablet SIM (TX): 20 ms browser `AudioWorklet` frame (320 samples at 16 kHz), LAN WebSocket, 6-frame Python TX queue cap (120 ms ceiling), native mono `pw-cat --channels 1 --latency 20ms` (no stereo upmix/downmix), and the Bluetooth HFP SCO link.
+- Tablet SIM to browser speaker (RX): Bluetooth HFP SCO link, native mono `pw-cat --channels 1 --latency 20ms` (20 ms / 640-byte mono reads), LAN WebSocket, and a 25 ms WebAudio jitter buffer (`latencyHint: interactive`, 100 ms drift cap).
 
 ## Files
 

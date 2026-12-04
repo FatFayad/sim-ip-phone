@@ -151,6 +151,8 @@
     background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px;
   }
   .error-msg { color: #fca5a5; font-size: 13px; margin-top: 8px; min-height: 18px; }
+  .btn-toggled { background: rgba(239, 68, 68, 0.22); border-color: rgba(239, 68, 68, 0.6); color: #fecaca; }
+  .pill.bt { color: #93c5fd; border-color: rgba(59, 130, 246, 0.5); background: rgba(59, 130, 246, 0.14); }
 </style>
 </head>
 <body>
@@ -168,6 +170,7 @@
       <span class="pill" id="pillAdb">ADB: ...</span>
       <span class="pill" id="pillSim">SIM: ...</span>
       <span class="pill" id="pillJack">Audio: ...</span>
+      <span class="pill" id="pillRtt">Ping: --</span>
     </div>
   </div>
 
@@ -273,6 +276,7 @@
       </div>
 
       <div id="settingsBody" class="hidden" style="margin-top:10px;">
+        <div id="alsaSliders">
         <div class="slider-group">
           <label><span>Caller In (Capture)</span><span id="valCap">48</span></label>
           <input type="range" id="rngCap" min="0" max="63" value="48" />
@@ -281,8 +285,9 @@
           <label><span>Mic Out (Line Out)</span><span id="valOut">30</span></label>
           <input type="range" id="rngOut" min="10" max="60" value="30" />
         </div>
+        </div>
         <div class="row" style="margin-top:12px;">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+          <label id="humWrap" style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
             <input type="checkbox" id="chkHum" checked />
             <span>180 Hz Hum Filter</span>
           </label>
@@ -296,7 +301,7 @@
 <script>
 (() => {
   const TARGET_RATE = 16000;
-  const FRAME_SAMPLES = 640;
+  const FRAME_SAMPLES = 320;
 
   let ctrlWs = null;
   let audioWs = null;
@@ -319,6 +324,7 @@
   let startingMic = false;
   let dialGraceUntil = 0;
   let nextPlayTime = 0;
+  let pingSentAt = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -342,7 +348,7 @@
     if (ringInterval) return;
     const playBurst = () => {
       try {
-        const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
         audioCtx = ctx;
         if (ctx.state === "suspended") ctx.resume().catch(() => {});
         const now = ctx.currentTime;
@@ -375,7 +381,7 @@
   async function ensureAudioStarted() {
     if (!audioCtx) {
       try {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
       } catch {}
     }
     if (audioCtx && audioCtx.state === "suspended") {
@@ -570,8 +576,8 @@
       src.connect(audioCtx.destination);
 
       const now = audioCtx.currentTime;
-      if (nextPlayTime < now || nextPlayTime > now + 0.24) {
-        nextPlayTime = now + 0.06;
+      if (nextPlayTime < now || nextPlayTime > now + 0.10) {
+        nextPlayTime = now + 0.025;
       }
       src.start(nextPlayTime);
       nextPlayTime += buf.duration;
@@ -595,6 +601,12 @@
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
         renderState(msg);
+      } else if (msg.type === "pong" && pingSentAt) {
+        const rtt = Math.max(1, Math.round(performance.now() - pingSentAt));
+        const pr = $("pillRtt");
+        pr.textContent = `Ping: ${rtt} ms`;
+        pr.className = `pill ${rtt < 30 ? "ok" : (rtt < 100 ? "warn" : "bad")}`;
+        pingSentAt = 0;
       } else if (msg.type === "error") {
         showError("dialError", msg.message);
       }
@@ -628,23 +640,31 @@
     pSim.className = `pill ${s.voice_state === "home" || s.voice_state === "roaming" ? "ok" : "warn"}`;
 
     const pJack = $("pillJack");
-    if (s.jack_mode === "headset") {
-      pJack.textContent = "🎧+🎤 Headset Ready";
+    const isBt = s.jack_mode === "bt_hfp";
+    if (isBt) {
+      pJack.textContent = "Bluetooth HFP";
+      pJack.className = "pill bt";
+    } else if (s.jack_mode === "headset") {
+      pJack.textContent = "Headset Ready";
       pJack.className = "pill ok";
     } else if (s.jack_mode === "headphone") {
-      pJack.textContent = "🎧 Audio Out Only";
+      pJack.textContent = "Audio Out Only";
       pJack.className = "pill warn";
     } else {
-      pJack.textContent = "⚠️ 3.5mm Unplugged";
+      pJack.textContent = "3.5mm Unplugged";
       pJack.className = "pill bad";
     }
+    $("alsaSliders").classList.toggle("hidden", isBt);
+    $("humWrap").classList.toggle("hidden", isBt);
 
     $("rngCap").value = s.capture_volume;
     $("valCap").textContent = s.capture_volume;
     $("rngOut").value = s.line_out_volume;
     $("valOut").textContent = s.line_out_volume;
     $("chkHum").checked = !!s.hum_filter;
-    $("bridgeBadge").textContent = s.audio_bridge_active ? "Audio bridge LIVE (16 kHz PCM)" : "Audio bridge idle";
+    $("bridgeBadge").textContent = s.audio_bridge_active
+      ? (isBt ? "BT HFP LIVE (16 kHz mono, 20 ms)" : "Audio bridge LIVE (16 kHz PCM)")
+      : (isBt ? "BT HFP standby (opens on call)" : "Audio bridge idle");
     $("btnAudioTest").textContent = s.manual_monitor ? "Stop Audio Test" : "Live Audio Test";
 
     const callCard = $("callCard");
@@ -675,7 +695,10 @@
       }
     }
 
-    $("dialActionRow").classList.toggle("hidden", s.call_state === 2 && inCallKeypad);
+    const hideDial = s.call_state === 2 && !inCallKeypad;
+    $("navTabs").classList.toggle("hidden", s.call_state === 2);
+    $("viewDial").classList.toggle("hidden", hideDial || (s.call_state !== 2 && !$("tabDial").classList.contains("active")));
+    $("dialActionRow").classList.toggle("hidden", s.call_state === 2);
     renderHistory(s.recent_calls || []);
   }
 
@@ -813,14 +836,17 @@
   $("btnMuteMic").onclick = () => {
     micMuted = !micMuted;
     $("btnMuteMic").textContent = micMuted ? "Mic: Muted" : "Mic: On";
+    $("btnMuteMic").classList.toggle("btn-toggled", micMuted);
   };
   $("btnMuteSpk").onclick = () => {
     spkMuted = !spkMuted;
     $("btnMuteSpk").textContent = spkMuted ? "Speaker: Muted" : "Speaker: On";
+    $("btnMuteSpk").classList.toggle("btn-toggled", spkMuted);
   };
   $("btnToggleDtmf").onclick = () => {
     inCallKeypad = !inCallKeypad;
-    $("dialActionRow").classList.toggle("hidden", appState && appState.call_state === 2 && inCallKeypad);
+    $("btnToggleDtmf").classList.toggle("btn-toggled", inCallKeypad);
+    if (appState) renderState(appState);
   };
 
   $("settingsHeader").onclick = () => {
@@ -857,6 +883,13 @@
     }
   };
 
+  setInterval(() => {
+    if (ctrlWs && ctrlWs.readyState === WebSocket.OPEN) {
+      pingSentAt = performance.now();
+      sendCtrl({ action: "ping" });
+    }
+  }, 5000);
+
   // Timer & VU animation loop
   setInterval(() => {
     if (appState && appState.call_state === 2 && appState.call_started_ts) {
@@ -872,7 +905,7 @@
   // Resume suspended AudioContext on any tap/click/key anywhere on the page
   const unlockAudioOnGesture = () => {
     if (!audioCtx) {
-      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch {}
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" }); } catch {}
     }
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});

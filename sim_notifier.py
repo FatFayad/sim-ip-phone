@@ -936,7 +936,7 @@ def send_discord_embed(
             if 500 <= exc.code < 600 and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            msg = f"Discord webhook HTTP {exc.code}: {err_body[:300]}"
+            msg = f"Discord webhook HTTP {exc.code}"
             print(f"[ERROR] {msg}", file=sys.stderr, flush=True)
             if raise_on_error:
                 raise RuntimeError(msg) from exc
@@ -947,7 +947,7 @@ def send_discord_embed(
                 time.sleep(1.5 * (attempt + 1))
                 continue
 
-    msg = f"Discord webhook request failed: {last_err}"
+    msg = f"Discord webhook request failed: {type(last_err).__name__}"
     print(f"[ERROR] {msg}", file=sys.stderr, flush=True)
     if raise_on_error:
         raise RuntimeError(msg) from last_err
@@ -982,7 +982,7 @@ class DiscordGatewayThread(threading.Thread):
             with urllib.request.urlopen(req, timeout=10):
                 pass
         except Exception as exc:
-            print(f"[ERROR] Interaction reply failed: {exc}", file=sys.stderr, flush=True)
+            print(f"[ERROR] Interaction reply failed: {type(exc).__name__}", file=sys.stderr, flush=True)
 
     def _handle_interaction(self, data: dict[str, object]) -> None:
         if data.get("type") != 3:
@@ -1029,7 +1029,7 @@ class DiscordGatewayThread(threading.Thread):
                 f"✅ Sent `{item['code']}` (from **{item['sender']}**) to **{label}** (`{number}`).",
             )
         except Exception as exc:
-            print(f"[ERROR] OTP resend failed: {exc}", file=sys.stderr, flush=True)
+            print(f"[ERROR] OTP resend failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             self._reply_interaction(int_id, int_token, f"❌ Failed to send SMS: `{_truncate(str(exc), 200)}`")
 
     def run(self) -> None:

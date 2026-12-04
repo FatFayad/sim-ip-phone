@@ -54,8 +54,9 @@ DTMF_KEYCODES = {
 }
 
 SAMPLE_RATE = 16000
-FRAME_SAMPLES = 640  # 40 ms at 16 kHz
-STEREO_CHUNK_BYTES = FRAME_SAMPLES * 4  # 2560 bytes (S16_LE stereo)
+FRAME_SAMPLES = 320  # 20 ms at 16 kHz (standard VoIP frame)
+MONO_CHUNK_BYTES = FRAME_SAMPLES * 2  # 640 bytes (S16_LE mono)
+STEREO_CHUNK_BYTES = FRAME_SAMPLES * 4  # 1280 bytes (S16_LE stereo)
 COOKIE_NAME = "sim_caller_session"
 SESSION_TTL_SECONDS = 30 * 86400
 HPF_ALPHA = 0.9329  # ~183 Hz 1st-order high-pass at 16 kHz
@@ -392,7 +393,8 @@ class AlsaAudioBridge:
             self.tx_peak = 0
             self.rx_frames = 0
             self.rx_peak = 0
-            self._play_queue = asyncio.Queue(maxsize=12)
+            self._play_queue = asyncio.Queue(maxsize=6)
+            self._mono_io = False
 
             if self.config.audio_backend == "bt_hfp":
                 src_node, sink_node = await find_bt_hfp_nodes(self.config.bt_device_mac, wait_secs=4.5)
@@ -404,17 +406,18 @@ class AlsaAudioBridge:
                     )
                     self._play_queue = None
                     return
+                self._mono_io = True
                 self._rec_proc = await asyncio.create_subprocess_exec(
                     "pw-cat", "-r", "-a", "--format", "s16",
-                    "--rate", str(SAMPLE_RATE), "--channels", "2",
-                    "--latency", "40ms", "--target", src_node, "-",
+                    "--rate", str(SAMPLE_RATE), "--channels", "1",
+                    "--latency", "20ms", "--target", src_node, "-",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
                 self._play_proc = await asyncio.create_subprocess_exec(
                     "pw-cat", "-p", "-a", "--format", "s16",
-                    "--rate", str(SAMPLE_RATE), "--channels", "2",
-                    "--latency", "40ms", "--target", sink_node, "-",
+                    "--rate", str(SAMPLE_RATE), "--channels", "1",
+                    "--latency", "20ms", "--target", sink_node, "-",
                     stdin=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -524,11 +527,15 @@ class AlsaAudioBridge:
         try:
             while self.active:
                 try:
-                    chunk = await self._rec_proc.stdout.readexactly(STEREO_CHUNK_BYTES)
+                    read_n = MONO_CHUNK_BYTES if self._mono_io else STEREO_CHUNK_BYTES
+                    chunk = await self._rec_proc.stdout.readexactly(read_n)
                 except asyncio.IncompleteReadError:
                     break
-                hpf = self.hpf if self.hum_filter_enabled else None
-                mono_bytes = dsp_stereo_to_mono_hpf(chunk, hpf)
+                if self._mono_io:
+                    mono_bytes = chunk
+                else:
+                    hpf = self.hpf if self.hum_filter_enabled else None
+                    mono_bytes = dsp_stereo_to_mono_hpf(chunk, hpf)
                 rx_arr = array("h")
                 rx_arr.frombytes(mono_bytes)
                 rx_p = max((abs(s) for s in rx_arr), default=0)
@@ -561,9 +568,9 @@ class AlsaAudioBridge:
                 self.tx_frames += 1
                 if tx_p > self.tx_peak:
                     self.tx_peak = tx_p
-                stereo_bytes = dsp_mono_to_stereo(mono_bytes)
+                out_bytes = mono_bytes if self._mono_io else dsp_mono_to_stereo(mono_bytes)
                 try:
-                    self._play_proc.stdin.write(stereo_bytes)
+                    self._play_proc.stdin.write(out_bytes)
                     await self._play_proc.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     break
@@ -576,8 +583,9 @@ class AlsaAudioBridge:
                 await asyncio.sleep(2.0)
                 if not self.active:
                     break
-                # Continuously guard ALC897 Input Source = Line (2) against PipeWire/WirePlumber resets
-                await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
+                # Guard ALC897 mixer only in analog 3.5mm mode (BT HFP is digital)
+                if self.config.audio_backend != "bt_hfp":
+                    await apply_alc897_mixer(self.capture_volume, self.line_out_volume)
                 tx_db = (
                     20.0 * math.log10(self.tx_peak / 32768.0)
                     if self.tx_peak > 0
@@ -1154,8 +1162,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     server = uvicorn.Server(uv_cfg)
     print(
-        f"Starting {SERVICE_NAME} on https://{config.bind_host}:{config.https_port} "
-        f"(LAN https://<LAN_IP>:{config.https_port})",
+        f"Starting {SERVICE_NAME} on https://{config.bind_host}:{config.https_port}",
         flush=True,
     )
     server.run()
@@ -1196,8 +1203,8 @@ def cmd_set_pin(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     config = load_caller_config(args.config, ensure_secret=False)
     print(f"Service ({SERVICE_NAME}): {_service_active_status()}")
-    print(f"LAN URL: https://<LAN_IP>:{config.https_port}")
-    print(f"Tailscale URL: https://<TAILSCALE_IP>:{config.https_port}")
+    print(f"Bind URL: https://{config.bind_host}:{config.https_port}")
+    print(f"Audio backend: {config.audio_backend}")
     print(f"TLS cert: {DEFAULT_CERT_PATH} ({'present' if DEFAULT_CERT_PATH.exists() else 'missing'})")
 
     try:
@@ -1297,21 +1304,21 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
     assert validate_pin("ab") is not None
     assert validate_pin("847291") is None
 
-    for ok_ip in ("127.0.0.1", "::1", "192.168.1.50", "10.0.0.5", "100.64.0.10", "::ffff:192.168.1.50"):
+    for ok_ip in ("127.0.0.1", "::1", "192.168.1.101", "10.0.0.5", "100.64.0.10", "::ffff:192.168.1.50"):
         assert is_allowed_client_ip(ok_ip), f"Should allow {ok_ip}"
     for bad_ip in ("", None, "8.8.8.8", "1.1.1.1", "203.0.113.5", "not-an-ip"):
         assert not is_allowed_client_ip(bad_ip), f"Should block {bad_ip}"
 
     lim = LoginRateLimiter(max_fails=3, window_s=60)
-    assert lim.retry_after("192.168.2.9", now=100.0) == 0
-    assert lim.record_failure("192.168.2.9", now=100.0) == 0
-    assert lim.record_failure("192.168.2.9", now=101.0) == 0
-    assert lim.record_failure("192.168.2.9", now=102.0) == 60
-    assert lim.retry_after("192.168.2.9", now=120.0) == 42
-    assert lim.retry_after("192.168.2.9", now=165.0) == 0
-    lim.record_failure("192.168.2.9", now=170.0)
-    lim.reset("192.168.2.9")
-    assert lim.retry_after("192.168.2.9", now=171.0) == 0
+    assert lim.retry_after("192.168.1.9", now=100.0) == 0
+    assert lim.record_failure("192.168.1.9", now=100.0) == 0
+    assert lim.record_failure("192.168.1.9", now=101.0) == 0
+    assert lim.record_failure("192.168.1.9", now=102.0) == 60
+    assert lim.retry_after("192.168.1.9", now=120.0) == 42
+    assert lim.retry_after("192.168.1.9", now=165.0) == 0
+    lim.record_failure("192.168.1.9", now=170.0)
+    lim.reset("192.168.1.9")
+    assert lim.retry_after("192.168.1.9", now=171.0) == 0
 
     print("IP-CALLER SELF-TEST OK")
     return 0
